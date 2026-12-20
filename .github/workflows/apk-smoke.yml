@@ -1,0 +1,52 @@
+name: Android APK smoke test
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    steps:
+      - name: Download and verify the signed public APK
+        run: |
+          set -eu
+          curl -fLSs --retry 3 -o app.apk https://github.com/nigibasa/trime-merge-alerts/releases/download/v1.0.1/trime-merge-alerts-v1.0.1-universal.apk
+          echo 'acfb6f59cb7277774bc8a599758a6c9aeaefdc46b7a9dc2a58cc28722f1f80a7  app.apk' | sha256sum -c -
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$tools" verify --verbose --print-certs app.apk
+      - name: Boot a disposable Android 15 device
+        run: |
+          set -eu
+          sudo setfacl -m u:"$(id -un)":rw /dev/kvm || sudo chown "$(id -u)" /dev/kvm
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          image="system-images;android-35;google_apis;x86_64"
+          sdkmanager --install "emulator" "platform-tools" "$image" > "$RUNNER_TEMP/sdk.log"
+          echo no | avdmanager create avd -n smoke -k "$image" --force
+          adb start-server
+          nohup emulator -avd smoke -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect -no-metrics > "$RUNNER_TEMP/emulator.log" 2>&1 < /dev/null &
+          timeout 320 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done' || { tail -40 "$RUNNER_TEMP/emulator.log"; exit 1; }
+          adb shell input keyevent 82
+      - name: Verify installation, launcher, IME registration and service activation
+        run: |
+          set -eu
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          pkg=com.osfans.trime.mergealerts
+          ime="$pkg/com.osfans.trime.ime.core.TrimeInputMethodService"
+          adb install --no-streaming app.apk
+          adb shell pm path "$pkg" | grep -F 'package:'
+          adb shell ime list -a -s | grep -F "$ime"
+          adb shell ime enable "$ime"
+          adb shell ime set "$ime"
+          adb shell settings get secure default_input_method | grep -F "$ime"
+          adb shell am start -W -n "$pkg/com.osfans.trime.MainLauncherAlias" | tee start.txt
+          grep -F 'Status: ok' start.txt
+          sleep 10
+          adb shell pidof "$pkg"
+          adb shell dumpsys activity activities | grep -E 'ResumedActivity|topResumedActivity|Hist #' | grep -F "$pkg" | cut -c1-180
+          if adb logcat -d -b crash | grep -F "$pkg"; then exit 1; fi
+          echo "Install, launch and IME checks passed."
+      - name: Stop test device
+        if: always()
+        run: '"$ANDROID_HOME/platform-tools/adb" emu kill || true'

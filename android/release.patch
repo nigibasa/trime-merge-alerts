@@ -1,0 +1,173 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -1,3 +1,4 @@
++// Modified 2026-12-20 for Trime Merge Alerts, using verified upstream native binaries.
+ /*
+  * SPDX-FileCopyrightText: 2015 - 2025 Rime community
+  * SPDX-License-Identifier: GPL-3.0-or-later
+@@ -5,12 +6,7 @@
+ @file:Suppress("UnstableApiUsage")
+ 
+ plugins {
+-    id("com.osfans.trime.app-convention")
+-    id("com.osfans.trime.native-app-convention")
+-    id("com.osfans.trime.data-checksums")
+-    id("com.osfans.trime.native-cache-hash")
+-    id("com.osfans.trime.opencc-data")
+-    alias(libs.plugins.aboutlibraries)
++    alias(libs.plugins.android.application)
+     alias(libs.plugins.kotlin.serialization)
+     alias(libs.plugins.kotlin.parcelize)
+     alias(libs.plugins.ksp)
+@@ -22,25 +18,21 @@
+     buildToolsVersion = "37.0.0"
+ 
+     defaultConfig {
+-        applicationId = "com.osfans.trime"
++        applicationId = "com.osfans.trime.mergealerts"
+         minSdk = 21
+         targetSdk = 37
+-        versionCode = 20261101
+-        versionName = "3.3.13"
++        versionCode = 20261201
++        versionName = "3.3.13-alerts.1"
+ 
+         multiDexEnabled = true
+-        buildConfigField("String", "BUILDER", "\"${project.builder}\"")
+-        buildConfigField("long", "BUILD_TIMESTAMP", project.buildTimestamp)
+-        buildConfigField("String", "BUILD_COMMIT_HASH", "\"${project.buildCommitHash}\"")
+-        buildConfigField("String", "BUILD_GIT_REPO", "\"${project.buildGitRepo}\"")
+-        buildConfigField("String", "BUILD_VERSION_NAME", "\"${project.buildVersionName}\"")
++        buildConfigField("String", "BUILDER", "\"Trime Merge Alerts\"")
++        buildConfigField("long", "BUILD_TIMESTAMP", "1797724800000L")
++        buildConfigField("String", "BUILD_COMMIT_HASH", "\"v1.0.1\"")
++        buildConfigField("String", "BUILD_GIT_REPO", "\"https://github.com/nigibasa/trime-merge-alerts\"")
++        buildConfigField("String", "BUILD_VERSION_NAME", "\"3.3.13-alerts.1\"")
++        buildConfigField("String", "LIBRIME_VERSION", "\"1.17.0-73-g56737cd2\"")
++        buildConfigField("String", "OPENCC_VERSION", "\"ver.1.4.2-0-g025f371d\"")
+     }
+-
+-    base {
+-        // https://www.norio.be/blog/archivesBaseName-removed-from-gradle9.html
+-        archivesName = "${android.defaultConfig.applicationId}-$buildVersionName"
+-    }
+-
+     buildFeatures {
+         buildConfig = true
+         viewBinding = true
+@@ -49,36 +41,15 @@
+ 
+     buildTypes {
+         release {
+-            isMinifyEnabled = true
+-            isShrinkResources = true
+-            proguardFiles(
+-                getDefaultProguardFile("proguard-android-optimize.txt"),
+-                "proguard-rules.pro",
+-            )
+-            signingConfig =
+-                project.signKeyFile?.let {
+-                    signingConfigs.create("release") {
+-                        storeFile = it
+-                        storePassword = project.signKeyStorePwd
+-                        keyAlias = project.signKeyAlias
+-                        keyPassword = project.signKeyPwd
+-                    }
+-                }
+-
+-            resValue("string", "trime_app_name", "@string/app_name_release")
++            isMinifyEnabled = false
++            isShrinkResources = false
++            resValue("string", "trime_app_name", "@string/alerts_app_label")
+         }
+         debug {
+             applicationIdSuffix = ".debug"
+-
+-            resValue("string", "trime_app_name", "@string/app_name_debug")
+-        }
+-        all {
+-            // remove META-INF/version-control-info.textproto
+-            @Suppress("UnstableApiUsage")
+-            vcsInfo.include = false
++            resValue("string", "trime_app_name", "Trime Merge Alerts Debug")
+         }
+     }
+-
+     compileOptions {
+         sourceCompatibility = JavaVersion.VERSION_11
+         targetCompatibility = JavaVersion.VERSION_11
+@@ -96,6 +67,7 @@
+     }
+ 
+     packaging {
++        jniLibs.keepDebugSymbols += "**/librime_jni.so"
+         resources {
+             excludes +=
+                 setOf(
+@@ -109,20 +81,12 @@
+     }
+ }
+ 
+-aboutLibraries {
+-    collect {
+-        configPath.set(file("licenses").takeIf { it.exists() })
+-        fetchRemoteLicense.set(false)
+-        fetchRemoteFunding.set(false)
+-        includePlatform.set(false)
+-    }
+-    export {
+-        excludeFields.set(
+-            setOf("generated", "developers", "organization", "scm", "funding", "content"),
+-        )
++kotlin {
++    compilerOptions {
++        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
++        freeCompilerArgs.add("-Xannotation-default-target=param-property")
+     }
+ }
+-
+ ksp {
+     arg("room.schemaLocation", "$projectDir/schemas")
+ }
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -1,9 +1,9 @@
++// Modified 2026-12-20 for Trime Merge Alerts, using verified upstream native binaries.
+ // SPDX-FileCopyrightText: 2015 - 2024 Rime community
+ //
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
+ pluginManagement {
+-    includeBuild("build-logic")
+     repositories {
+         gradlePluginPortal()
+         google()
+diff --git a/build.gradle.kts b/build.gradle.kts
+--- a/build.gradle.kts
++++ b/build.gradle.kts
+@@ -1,22 +1,12 @@
++// Modified 2026-12-20 for Trime Merge Alerts, using verified upstream native binaries.
+ // SPDX-FileCopyrightText: 2015 - 2024 Rime community
+ //
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
+ plugins {
+     alias(libs.plugins.android.application) apply false
+-    alias(libs.plugins.android.library) apply false
+-    alias(libs.plugins.aboutlibraries) apply false
+     alias(libs.plugins.ksp) apply false
+     alias(libs.plugins.kotlin.jvm) apply false
+     alias(libs.plugins.kotlin.serialization) apply false
+     alias(libs.plugins.kotlin.parcelize) apply false
+-    alias(libs.plugins.spotless)
+ }
+-
+-spotless {
+-    kotlin {
+-        target("**/*.kt", "**/*.kts")
+-        targetExclude("build-logic/convention/build/**")
+-        ktlint("1.8.0")
+-    }
+-}

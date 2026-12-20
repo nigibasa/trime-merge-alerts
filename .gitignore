@@ -5,3 +5,17 @@
 !/LICENSE
 !/README.md
 !/merge-alerts.patch
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/apk-smoke.yml
+!/android/
+/android/*
+!/android/BUILD.md
+!/android/prepare.py
+!/android/release.patch
+!/android/notices/
+/android/notices/*
+!/android/notices/*.md
+!/android/notices/*.txt

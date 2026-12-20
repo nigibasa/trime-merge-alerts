@@ -4,6 +4,18 @@
 
 [查看补丁](merge-alerts.patch) · [版本记录](CHANGELOG.md) · [许可证](LICENSE)
 
+## 直接安装
+
+**[下载通用 APK · v1.0.1](https://github.com/nigibasa/trime-merge-alerts/releases/download/v1.0.1/trime-merge-alerts-v1.0.1-universal.apk)** · [版本与校验文件](https://github.com/nigibasa/trime-merge-alerts/releases/tag/v1.0.1) · [构建说明](android/BUILD.md) · [第三方许可](android/notices/README.md)
+
+同一个 APK 支持 arm64-v8a、armeabi-v7a、x86_64 和 x86。此版本为独立签名的社区修改版，安装后显示为「同文·合并提醒版」。包名为 `com.osfans.trime.mergealerts`，可以与官方版共存。
+
+1. 下载上方 APK，在 Android 上打开并按系统提示安装。
+2. 启动应用，按向导在系统设置中启用并选择「同文·合并提醒版」。输入法可读取输入内容，请仅启用你信任的版本。
+3. 按需开启定时同步和失败通知。安装包使用同文原有的内置方案，不带个人词库或同步服务器。不会自动迁移其他输入法的数据。
+
+SHA-256 校验值为 `acfb6f59cb7277774bc8a599758a6c9aeaefdc46b7a9dc2a58cc28722f1f80a7`。
+
 ## 提醒规则
 
 | 后台任务结果 | 应用行为 |
@@ -23,9 +35,9 @@
 - 主题诊断的复制和分享仅输出检查状态、问题等级、问题代码和数量。摘要不附带设备、构建者、主题名称、路径、词条、原始日志或异常堆栈。
 - 摘要只统计当前可见日志缓冲区中的已知格式，不能用来判断历史同步是否全部成功。本机原始日志、系统错误报告和截图仍可能包含个人信息，分享前请检查。
 
-## 应用补丁
+## 只给上游源码应用功能补丁
 
-请在新的工作目录中使用原版 v3.3.13。补丁已包含全部改动，无需叠加其他版本。从本仓库根目录执行以下命令。
+要编译与上方 APK 一致的独立版本，请按[独立版构建说明](android/BUILD.md)操作。以下步骤用于原版 v3.3.13 的开发者。补丁已包含全部改动，无需叠加其他版本。从本仓库根目录执行以下命令。
 
 ```sh
 git clone --branch v3.3.13 --recurse-submodules https://github.com/osfans/trime.git trime
