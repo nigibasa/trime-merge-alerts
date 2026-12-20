@@ -1,0 +1,749 @@
+diff --git a/app/src/main/java/com/osfans/trime/TrimeApplication.kt b/app/src/main/java/com/osfans/trime/TrimeApplication.kt
+--- a/app/src/main/java/com/osfans/trime/TrimeApplication.kt
++++ b/app/src/main/java/com/osfans/trime/TrimeApplication.kt
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
++// Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch).
+ package com.osfans.trime
+ 
+ import android.app.Application
+@@ -27,6 +28,7 @@
+ import com.osfans.trime.ui.main.LogActivity
+ import com.osfans.trime.util.isNightMode
+ import com.osfans.trime.worker.BackgroundSyncWork
++import com.osfans.trime.worker.MergeAlerts
+ import kotlinx.coroutines.CoroutineName
+ import kotlinx.coroutines.MainScope
+ import kotlinx.coroutines.launch
+@@ -207,6 +209,7 @@
+         if (isDirectBootMode) return
+         coroutineScope.launch {
+             BackgroundSyncWork.start(directBootAwareContext)
++            MergeAlerts.prepare(directBootAwareContext)
+         }
+     }
+ 
+diff --git a/app/src/main/java/com/osfans/trime/core/Rime.kt b/app/src/main/java/com/osfans/trime/core/Rime.kt
+--- a/app/src/main/java/com/osfans/trime/core/Rime.kt
++++ b/app/src/main/java/com/osfans/trime/core/Rime.kt
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
++// Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch).
+ package com.osfans.trime.core
+ 
+ import com.osfans.trime.BuildConfig
+@@ -170,7 +171,11 @@
+             }
+         // Mirror the local user data dir back to the external tree, so the
+         // userdb dumps written by the maintenance above are pushed out.
+-        return syncOk && UserDataManager.sync()
++        val completed = syncOk && UserDataManager.sync()
++        if (completed) {
++            com.osfans.trime.worker.MergeAlerts.success(com.osfans.trime.util.appContext)
++        }
++        return completed
+     }
+ 
+     override suspend fun processKey(
+diff --git a/app/src/main/java/com/osfans/trime/core/data/UserDataManager.kt b/app/src/main/java/com/osfans/trime/core/data/UserDataManager.kt
+--- a/app/src/main/java/com/osfans/trime/core/data/UserDataManager.kt
++++ b/app/src/main/java/com/osfans/trime/core/data/UserDataManager.kt
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
++// Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch).
+ package com.osfans.trime.core.data
+ 
+ import android.annotation.SuppressLint
+@@ -16,6 +17,7 @@
+ import com.osfans.trime.util.DeployNotification
+ import com.osfans.trime.util.FileUtils
+ import com.osfans.trime.util.appContext
++import com.osfans.trime.util.tryNotification
+ import io.github.whiredplanck.storageaccess.StorageAccess
+ import io.github.whiredplanck.storageaccess.StorageDocument
+ import kotlinx.coroutines.Dispatchers
+@@ -160,7 +162,7 @@
+     suspend fun sync(): Boolean = lock.withLock {
+         if (!useExternalSync()) return@withLock true
+         if (!hasExternalAccess()) {
+-            DeployNotification.promptDataPathPermissionRevoked()
++            tryNotification { DeployNotification.promptDataPathPermissionRevoked() }
+             return@withLock false
+         }
+ 
+@@ -213,8 +215,10 @@
+                     throw e
+                 } catch (e: SecurityException) {
+                     throw e
+-                } catch (e: Exception) {
+-                    Timber.w(e, "Failed to sync $path")
++                } catch (e: kotlinx.coroutines.CancellationException) {
++                    throw e
++                } catch (_: Exception) {
++                    Timber.w("Sync entry failed")
+                     oldManifest.files[path]?.let { newMap[path] = it }
+                 }
+             }
+@@ -245,13 +249,13 @@
+ 
+         // --- Deletion handling ---
+         if (inManifest != null && local == null && remote != null) {
+-            Timber.d("Deleting external (local deletion detected): $path")
++            Timber.d("Deleting external entry after local deletion")
+             StorageAccess.delete(remote.uri)
+             if (remoteIsDir) removed += path
+             return
+         }
+         if (inManifest != null && local != null && remote == null) {
+-            Timber.d("Deleting local (external deletion detected): $path")
++            Timber.d("Deleting local entry after external deletion")
+             FileUtils.delete(local).getOrThrow()
+             if (localIsDir) removed += path
+             return
+@@ -262,7 +266,7 @@
+ 
+         // Type mismatch: prioritize the external side
+         if (local != null && remote != null && localIsDir != remoteIsDir) {
+-            Timber.d("Type mismatch for $path, prioritizing external")
++            Timber.d("Type mismatch, prioritizing external")
+             if (localIsDir) {
+                 FileUtils.delete(local).getOrThrow()
+                 removed += path
+@@ -309,7 +313,7 @@
+                     localDigest = localHash(local)
+                     remoteDigest = remoteHash(remote)
+                     if (localDigest != null && localDigest == remoteDigest) {
+-                        Timber.d("Content match for $path, skipping transfer")
++                        Timber.d("Content match, skipping transfer")
+                         localChanged = false
+                         remoteChanged = false
+                     }
+diff --git a/app/src/main/java/com/osfans/trime/daemon/RimeDaemon.kt b/app/src/main/java/com/osfans/trime/daemon/RimeDaemon.kt
+--- a/app/src/main/java/com/osfans/trime/daemon/RimeDaemon.kt
++++ b/app/src/main/java/com/osfans/trime/daemon/RimeDaemon.kt
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
++// Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch).
+ package com.osfans.trime.daemon
+ 
+ import android.app.PendingIntent
+@@ -20,6 +21,7 @@
+ import com.osfans.trime.util.appContext
+ import com.osfans.trime.util.readText
+ import com.osfans.trime.util.subprocess
++import com.osfans.trime.util.tryNotification
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.launch
+@@ -115,7 +117,7 @@
+     private var restartId = 0
+ 
+     init {
+-        DeployNotification.ensureChannel()
++        tryNotification { DeployNotification.ensureChannel() }
+         TrimeApplication.getInstance().coroutineScope.launch {
+             realRime.messageFlow.collect {
+                 handleRimeMessage(it)
+@@ -167,15 +169,15 @@
+         if (it is RimeMessage.DeployMessage) {
+             when (it.data) {
+                 RimeMessage.DeployMessage.State.Start -> {
+-                    DeployNotification.showProgress()
++                    // Routine maintenance stays silent.
+                     withContext(Dispatchers.IO) { subprocess("logcat", "--clear") }
+                 }
+ 
+                 RimeMessage.DeployMessage.State.Success -> {
+-                    DeployNotification.showSuccess()
+-                }
+-
+-                RimeMessage.DeployMessage.State.Failure -> {
++                    tryNotification { DeployNotification.cancel() }
++                }
++
++                RimeMessage.DeployMessage.State.Failure -> tryNotification {
+                     val intent =
+                         Intent(appContext, LogActivity::class.java).apply {
+                             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+diff --git a/app/src/main/java/com/osfans/trime/ui/main/LogActivity.kt b/app/src/main/java/com/osfans/trime/ui/main/LogActivity.kt
+--- a/app/src/main/java/com/osfans/trime/ui/main/LogActivity.kt
++++ b/app/src/main/java/com/osfans/trime/ui/main/LogActivity.kt
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
++// Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch).
+ package com.osfans.trime.ui.main
+ 
+ import android.content.ClipData
+@@ -21,11 +22,11 @@
+ import com.osfans.trime.TrimeApplication
+ import com.osfans.trime.databinding.ActivityLogBinding
+ import com.osfans.trime.ui.main.log.LogView
+-import com.osfans.trime.util.DeviceInfo
++import com.osfans.trime.util.DiagnosticSummary
+ import com.osfans.trime.util.Logcat
+-import com.osfans.trime.util.iso8601UTCDateTime
+ import com.osfans.trime.util.toast
+ import io.github.whiredplanck.storageaccess.StorageAccess
++import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.launch
+ import splitties.systemservices.clipboardManager
+ 
+@@ -99,24 +100,34 @@
+             clearButton.setOnClickListener {
+                 logView.clear()
+             }
++            val source = when {
++                intent.hasExtra(FROM_CRASH) -> DiagnosticSummary.Source.CRASH
++                intent.hasExtra(FROM_DEPLOY) -> DiagnosticSummary.Source.DEPLOY
++                else -> DiagnosticSummary.Source.LIVE
++            }
++            fun summary() = DiagnosticSummary.log(source, logView.currentLog)
++
+             exportButton.setOnClickListener {
+                 lifecycleScope.launch {
+-                    runCatching {
++                    try {
++                        val report = summary()
+                         val log = storageAccess.createFile(
+-                            filename = "$packageName-${iso8601UTCDateTime()}.txt",
++                            filename = "trime-diagnostics.txt",
+                             mimeType = "text/plain",
+                         ) ?: return@launch
+                         StorageAccess.writeFile(log.uri) { outs ->
+-                            outs.bufferedWriter().use {
+-                                it.write(DeviceInfo.get(this@LogActivity))
+-                                it.write(logView.currentLog)
+-                            }
++                            outs.bufferedWriter().use { it.write(report) }
+                         }
+-                    }.let { toast(it) }
++                        toast(R.string.done)
++                    } catch (e: CancellationException) {
++                        throw e
++                    } catch (_: Exception) {
++                        toast(R.string.failure)
++                    }
+                 }
+             }
+             copyButton.setOnClickListener {
+-                val data = ClipData.newPlainText("log", logView.currentLog)
++                val data = ClipData.newPlainText("summary", summary())
+                 clipboardManager.setPrimaryClip(data)
+                 if (clipboardManager.hasPrimaryClip()) {
+                     toast(R.string.copy_done)
+diff --git a/app/src/main/java/com/osfans/trime/ui/main/settings/theme/ThemeDiagnosticsActivity.kt b/app/src/main/java/com/osfans/trime/ui/main/settings/theme/ThemeDiagnosticsActivity.kt
+--- a/app/src/main/java/com/osfans/trime/ui/main/settings/theme/ThemeDiagnosticsActivity.kt
++++ b/app/src/main/java/com/osfans/trime/ui/main/settings/theme/ThemeDiagnosticsActivity.kt
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
++// Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch).
+ package com.osfans.trime.ui.main.settings.theme
+ 
+ import android.content.ClipData
+@@ -21,7 +22,7 @@
+ import com.osfans.trime.data.theme.ThemeDiagnostics
+ import com.osfans.trime.data.theme.ThemeManager
+ import com.osfans.trime.databinding.ActivityThemeDiagnosticsBinding
+-import com.osfans.trime.util.DeviceInfo
++import com.osfans.trime.util.DiagnosticSummary
+ import com.osfans.trime.util.toast
+ import splitties.systemservices.clipboardManager
+ import splitties.views.recyclerview.verticalLayoutManager
+@@ -54,8 +55,7 @@
+         setContentView(binding.root)
+         val theme = ThemeManager.activeTheme
+         val findings = ThemeManager.activeFindings
+-        val themeId = ThemeManager.prefs.selectedTheme.getValue()
+-        val report = DeviceInfo.get(this) + ThemeDiagnostics.format(themeId, theme.name, findings)
++        val report = DiagnosticSummary.theme(findings)
+ 
+         with(binding) {
+             setSupportActionBar(diagnosticsToolbar.toolbar)
+diff --git a/app/src/main/java/com/osfans/trime/util/DiagnosticSummary.kt b/app/src/main/java/com/osfans/trime/util/DiagnosticSummary.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/osfans/trime/util/DiagnosticSummary.kt
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch).
++package com.osfans.trime.util
++
++import com.osfans.trime.data.theme.ThemeDiagnostics
++import com.osfans.trime.worker.MergeFailure
++
++/** Share only counters and known codes. Never copy a match or a raw line into the result. */
++internal object DiagnosticSummary {
++    enum class Source { CRASH, DEPLOY, LIVE }
++
++    // Android logcat in time or brief format.
++    private val level = Regex("""^(?:\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+)?([WEF])/""")
++    private val mergeCodes = MergeFailure.entries.associateWith { "Background merge failed [" + it.name + "]" }
++
++    fun log(source: Source, text: String): String {
++        val failures = mutableMapOf<MergeFailure, Int>()
++        var warnings = 0
++        var errors = 0
++        var fatal = 0
++        var notifications = 0
++        var transfers = 0
++        for (line in text.lineSequence()) {
++            when (level.find(line)?.groupValues?.get(1)) {
++                "W" -> warnings++
++                "E" -> errors++
++                "F" -> fatal++
++            }
++            when {
++                line.endsWith("Notification operation failed") -> notifications++
++                line.endsWith("Sync entry failed") -> transfers++
++                "Background merge failed [" in line -> {
++                    val code = mergeCodes.entries.firstOrNull { line.endsWith(it.value) }?.key ?: continue
++                    failures[code] = (failures[code] ?: 0) + 1
++                }
++            }
++        }
++        return buildString {
++            appendLine("Trime diagnostics / " + source.name)
++            appendLine("WARN=$warnings ERROR=$errors FATAL=$fatal")
++            appendLine("NOTIFICATION_FAILURES=$notifications SYNC_ENTRY_FAILURES=$transfers")
++            for (code in MergeFailure.entries) {
++                appendLine("MERGE_" + code.name + "=" + (failures[code] ?: 0))
++            }
++        }
++    }
++
++    fun theme(findings: List<ThemeDiagnostics.Finding>?): String = buildString {
++        appendLine("Trime theme diagnostics")
++        if (findings == null) {
++            appendLine("UNCHECKED")
++            return@buildString
++        }
++        appendLine("FINDINGS=" + findings.size)
++        val counts = findings.groupingBy { it.severity.name + "/" + it.code.name }.eachCount()
++        for ((code, count) in counts.toSortedMap()) {
++            appendLine("$code=$count")
++        }
++    }
++}
+diff --git a/app/src/main/java/com/osfans/trime/util/Notifications.kt b/app/src/main/java/com/osfans/trime/util/Notifications.kt
+--- a/app/src/main/java/com/osfans/trime/util/Notifications.kt
++++ b/app/src/main/java/com/osfans/trime/util/Notifications.kt
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
++// Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch).
+ package com.osfans.trime.util
+ 
+ import android.app.NotificationChannel
+@@ -15,7 +16,20 @@
+ import com.osfans.trime.R
+ import com.osfans.trime.ui.main.MainActivity
+ import com.osfans.trime.ui.main.NavigationRoute
++import kotlinx.coroutines.CancellationException
+ import splitties.systemservices.notificationManager
++import timber.log.Timber
++
++/** A missing or unavailable notification service must not interrupt sync. */
++internal inline fun tryNotification(action: () -> Unit) {
++    try {
++        action()
++    } catch (e: CancellationException) {
++        throw e
++    } catch (_: Exception) {
++        Timber.w("Notification operation failed")
++    }
++}
+ 
+ fun createNotificationChannel(
+     id: String,
+@@ -26,7 +40,7 @@
+             NotificationChannel(
+                 id,
+                 name,
+-                NotificationManager.IMPORTANCE_HIGH,
++                if (id == "rime-daemon") NotificationManager.IMPORTANCE_LOW else NotificationManager.IMPORTANCE_HIGH,
+             ).apply { description = id }
+         notificationManager.createNotificationChannel(channel)
+     }
+diff --git a/app/src/main/java/com/osfans/trime/worker/BackgroundSyncWork.kt b/app/src/main/java/com/osfans/trime/worker/BackgroundSyncWork.kt
+--- a/app/src/main/java/com/osfans/trime/worker/BackgroundSyncWork.kt
++++ b/app/src/main/java/com/osfans/trime/worker/BackgroundSyncWork.kt
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: GPL-3.0-or-later
+  */
+ 
++// Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch).
+ package com.osfans.trime.worker
+ 
+ import android.content.Context
+@@ -23,13 +24,23 @@
+     context: Context,
+     workerParams: WorkerParameters,
+ ) : CoroutineWorker(context, workerParams) {
++    private fun retryMerge(reason: MergeFailure): Result {
++        lastSyncStatus = false
++        lastSyncTime = System.currentTimeMillis()
++        MergeAlerts.failure(applicationContext, runAttemptCount, reason)
++        return Result.retry()
++    }
++
+     override suspend fun doWork(): Result {
+         try {
+             Timber.i("Starting background sync ...")
+             return doBackgroundSync()
+-        } catch (e: Exception) {
+-            Timber.e(e, "Background sync job failed.")
+-            return Result.retry()
++        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
++            return retryMerge(MergeFailure.TIMEOUT)
++        } catch (e: kotlinx.coroutines.CancellationException) {
++            throw e
++        } catch (_: Exception) {
++            return retryMerge(MergeFailure.ERROR)
+         }
+     }
+ 
+@@ -39,13 +50,15 @@
+         }
+         if (!UserDataManager.isStorageAvailable()) {
+             Timber.w("Background sync skipped: storage not available")
+-            return Result.retry()
++            return retryMerge(MergeFailure.STORAGE)
+         }
+         val rime = RimeDaemon.createSession(javaClass.name)
+         try {
+-            lastSyncStatus = rime.runOnReady { syncUserData() }
++            val completed = rime.runOnReady { syncUserData() }
++            if (!completed) return retryMerge(MergeFailure.ENGINE)
++            lastSyncStatus = true
+             lastSyncTime = System.currentTimeMillis()
+-            return if (lastSyncStatus) Result.success() else Result.retry()
++            return Result.success()
+         } finally {
+             RimeDaemon.destroySession(javaClass.name)
+         }
+diff --git a/app/src/main/java/com/osfans/trime/worker/MergeAlerts.kt b/app/src/main/java/com/osfans/trime/worker/MergeAlerts.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/java/com/osfans/trime/worker/MergeAlerts.kt
+@@ -0,0 +1,103 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch).
++package com.osfans.trime.worker
++
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.content.Context
++import android.content.Intent
++import android.os.Build
++import androidx.annotation.StringRes
++import androidx.core.app.NotificationCompat
++import com.osfans.trime.R
++import com.osfans.trime.ui.main.MainActivity
++import com.osfans.trime.util.tryNotification
++import timber.log.Timber
++
++internal enum class MergeFailure(@StringRes val message: Int) {
++    TIMEOUT(R.string.merge_timeout),
++    ERROR(R.string.merge_error),
++    STORAGE(R.string.merge_storage),
++    ENGINE(R.string.merge_engine),
++}
++
++internal object MergeAlerts {
++    // Keep the existing channel ID so Android preserves the user's notification settings.
++    private const val CHANNEL = "home_merge_failure"
++    private const val ID = 3413
++    private const val SENT = "reported"
++
++    private fun prefs(context: Context) = context.getSharedPreferences(CHANNEL, Context.MODE_PRIVATE)
++
++    private fun manager(context: Context) =
++        context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
++
++    private fun register(context: Context, service: NotificationManager) {
++        if (Build.VERSION.SDK_INT >= 26) {
++            val title = context.getString(R.string.merge_failure_title)
++            service.createNotificationChannel(
++                NotificationChannel(CHANNEL, title, NotificationManager.IMPORTANCE_HIGH).apply {
++                    description = context.getString(R.string.merge_failure_description)
++                    setShowBadge(false)
++                },
++            )
++        }
++    }
++
++    fun prepare(context: Context) {
++        tryNotification { register(context, manager(context)) }
++    }
++
++    @Synchronized
++    fun success(context: Context) {
++        tryNotification {
++            val state = prefs(context)
++            if (state.getBoolean(SENT, false)) {
++                // Re-arm first, even if the notification service is temporarily unavailable.
++                state.edit().remove(SENT).apply()
++                manager(context).cancel(ID)
++            }
++        }
++    }
++
++    @Synchronized
++    fun failure(context: Context, attempt: Int, reason: MergeFailure) {
++        // Only a fixed enum name reaches diagnostics, never arbitrary exception text.
++        Timber.w("Background merge failed [%s]", reason.name)
++        if (attempt < 1) return
++        tryNotification {
++            val state = prefs(context)
++            if (state.getBoolean(SENT, false)) return@tryNotification
++            val service = manager(context)
++            register(context, service)
++            if (Build.VERSION.SDK_INT >= 24 && !service.areNotificationsEnabled()) return@tryNotification
++            if (Build.VERSION.SDK_INT >= 26) {
++                val channel = service.getNotificationChannel(CHANNEL) ?: return@tryNotification
++                if (channel.importance == NotificationManager.IMPORTANCE_NONE) return@tryNotification
++            }
++            val open = PendingIntent.getActivity(
++                context,
++                ID,
++                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP),
++                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
++            )
++            val message = context.getString(R.string.merge_failure_message, context.getString(reason.message))
++            val notification = NotificationCompat.Builder(context, CHANNEL)
++                .setContentTitle(context.getString(R.string.merge_failure_title))
++                .setContentText(message)
++                .setStyle(NotificationCompat.BigTextStyle().bigText(message))
++                .setSmallIcon(R.drawable.ic_baseline_warning_24)
++                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
++                .setCategory(NotificationCompat.CATEGORY_ERROR)
++                .setPriority(NotificationCompat.PRIORITY_HIGH)
++                .setOnlyAlertOnce(true)
++                .setAutoCancel(true)
++                .setContentIntent(open)
++                .build()
++            service.notify(ID, notification)
++            state.edit().putBoolean(SENT, true).apply()
++        }
++    }
++}
+diff --git a/app/src/main/res/layout/activity_log.xml b/app/src/main/res/layout/activity_log.xml
+--- a/app/src/main/res/layout/activity_log.xml
++++ b/app/src/main/res/layout/activity_log.xml
+@@ -1,4 +1,5 @@
+ <?xml version="1.0" encoding="utf-8"?>
++<!-- Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch). -->
+ 
+ <!--
+ SPDX-FileCopyrightText: 2015 - 2024 Rime community
+@@ -43,28 +44,36 @@
+         <Button
+             android:id="@+id/clearButton"
+             style="?android:attr/buttonBarButtonStyle"
+-            android:layout_width="wrap_content"
++            android:layout_width="0dp"
++            android:layout_weight="1"
++            android:singleLine="false"
+             android:layout_height="wrap_content"
+             android:text="@string/clear" />
+ 
+         <Button
+             android:id="@+id/exportButton"
+             style="?android:attr/buttonBarButtonStyle"
+-            android:layout_width="wrap_content"
++            android:layout_width="0dp"
++            android:layout_weight="1"
++            android:singleLine="false"
+             android:layout_height="wrap_content"
+-            android:text="@string/export" />
++            android:text="@string/export_summary" />
+ 
+         <Button
+             android:id="@+id/copyButton"
+             style="?android:attr/buttonBarButtonStyle"
+-            android:layout_width="wrap_content"
++            android:layout_width="0dp"
++            android:layout_weight="1"
++            android:singleLine="false"
+             android:layout_height="wrap_content"
+-            android:text="@android:string/copy" />
++            android:text="@string/copy_summary" />
+ 
+         <Button
+             android:id="@+id/jumpToBottomButton"
+             style="?android:attr/buttonBarButtonStyle"
+-            android:layout_width="wrap_content"
++            android:layout_width="0dp"
++            android:layout_weight="1"
++            android:singleLine="false"
+             android:layout_height="wrap_content"
+             android:text="@string/scroll_to_bottom" />
+     </LinearLayout>
+diff --git a/app/src/main/res/layout/activity_theme_diagnostics.xml b/app/src/main/res/layout/activity_theme_diagnostics.xml
+--- a/app/src/main/res/layout/activity_theme_diagnostics.xml
++++ b/app/src/main/res/layout/activity_theme_diagnostics.xml
+@@ -1,4 +1,5 @@
+ <?xml version="1.0" encoding="utf-8"?>
++<!-- Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch). -->
+ 
+ <!--
+ SPDX-FileCopyrightText: 2015 - 2026 Rime community
+@@ -61,14 +62,14 @@
+             style="?android:attr/buttonBarButtonStyle"
+             android:layout_width="wrap_content"
+             android:layout_height="wrap_content"
+-            android:text="@android:string/copy" />
++            android:text="@string/copy_summary" />
+ 
+         <Button
+             android:id="@+id/shareButton"
+             style="?android:attr/buttonBarButtonStyle"
+             android:layout_width="wrap_content"
+             android:layout_height="wrap_content"
+-            android:text="@string/share" />
++            android:text="@string/share_summary" />
+     </LinearLayout>
+ 
+ </androidx.constraintlayout.widget.ConstraintLayout>
+diff --git a/app/src/main/res/values-zh-rCN/merge_alerts.xml b/app/src/main/res/values-zh-rCN/merge_alerts.xml
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/res/values-zh-rCN/merge_alerts.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch). -->
++<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
++<resources>
++    <string name="merge_failure_title">词库合并失败</string>
++    <string name="merge_failure_description">后台合并自动重试后仍未成功时提醒。</string>
++    <string name="merge_failure_message">自动重试后仍未成功（%1$s）。请在同文的「配置」中检查同步。</string>
++    <string name="merge_timeout">等待合并超时</string>
++    <string name="merge_error">同文同步异常</string>
++    <string name="merge_storage">无法访问词库目录</string>
++    <string name="merge_engine">引擎未完成合并</string>
++    <string name="copy_summary">复制摘要</string>
++    <string name="export_summary">导出摘要</string>
++    <string name="share_summary">分享摘要</string>
++</resources>
+diff --git a/app/src/main/res/values-zh-rTW/merge_alerts.xml b/app/src/main/res/values-zh-rTW/merge_alerts.xml
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/res/values-zh-rTW/merge_alerts.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch). -->
++<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
++<resources>
++    <string name="merge_failure_title">詞庫合併失敗</string>
++    <string name="merge_failure_description">背景合併自動重試後仍未成功時提醒。</string>
++    <string name="merge_failure_message">自動重試後仍未成功（%1$s）。請在同文的「設定」中檢查同步。</string>
++    <string name="merge_timeout">等待合併逾時</string>
++    <string name="merge_error">同步發生錯誤</string>
++    <string name="merge_storage">無法存取詞庫目錄</string>
++    <string name="merge_engine">引擎未完成合併</string>
++    <string name="copy_summary">複製摘要</string>
++    <string name="export_summary">匯出摘要</string>
++    <string name="share_summary">分享摘要</string>
++</resources>
+diff --git a/app/src/main/res/values/merge_alerts.xml b/app/src/main/res/values/merge_alerts.xml
+new file mode 100644
+--- /dev/null
++++ b/app/src/main/res/values/merge_alerts.xml
+@@ -0,0 +1,15 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch). -->
++<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
++<resources>
++    <string name="merge_failure_title">Dictionary merge failed</string>
++    <string name="merge_failure_description">Alert when a background merge still fails after a retry.</string>
++    <string name="merge_failure_message">Retry failed (%1$s). Check sync in Trime settings.</string>
++    <string name="merge_timeout">timeout</string>
++    <string name="merge_error">sync error</string>
++    <string name="merge_storage">storage unavailable</string>
++    <string name="merge_engine">engine did not finish</string>
++    <string name="copy_summary">Copy summary</string>
++    <string name="export_summary">Export summary</string>
++    <string name="share_summary">Share summary</string>
++</resources>
+diff --git a/app/src/test/java/com/osfans/trime/util/MergePrivacyTest.kt b/app/src/test/java/com/osfans/trime/util/MergePrivacyTest.kt
+new file mode 100644
+--- /dev/null
++++ b/app/src/test/java/com/osfans/trime/util/MergePrivacyTest.kt
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Modified 2026-12-20: merge alerts and private diagnostics (unofficial patch).
++package com.osfans.trime.util
++
++import com.osfans.trime.data.theme.ThemeDiagnostics
++import io.kotest.core.spec.style.StringSpec
++import kotlinx.coroutines.CancellationException
++
++class MergePrivacyTest :
++    StringSpec({
++        "a notification service error is contained" {
++            var attempts = 0
++            tryNotification { throw SecurityException("sample") }
++            tryNotification { attempts++ }
++            check(attempts == 1)
++        }
++
++        "cancellation still propagates" {
++            val cancellation = CancellationException()
++            val result = runCatching { tryNotification { throw cancellation } }
++            check(result.exceptionOrNull() === cancellation)
++        }
++
++        "raw lines, identifiers, paths, and exception text cannot escape" {
++            val log = listOf(
++                "01-02 03:04:05.678 W/Sample: Background merge failed [TIMEOUT]",
++                "E/Test: sample-private-text/secret",
++                "F/Test: sample-private-text",
++                "W/Test: Background merge failed [sample-private-text]",
++                "Notification operation failed",
++                "Sync entry failed",
++                "01-02 03:04:05.679 W/Sample: Background merge failed [STORAGE]",
++            ).joinToString("\n")
++            for (source in DiagnosticSummary.Source.entries) {
++                val report = DiagnosticSummary.log(source, log)
++                check("sample-private-text" !in report && "Sample" !in report && "01-02" !in report)
++                check("WARN=3 ERROR=1 FATAL=1" in report)
++                check("MERGE_TIMEOUT=1" in report && "MERGE_STORAGE=1" in report)
++                check("NOTIFICATION_FAILURES=1 SYNC_ENTRY_FAILURES=1" in report)
++            }
++        }
++
++        "unknown input has exactly the same summary as empty input" {
++            val source = DiagnosticSummary.Source.LIVE
++            check(DiagnosticSummary.log(source, "private\nunknown") == DiagnosticSummary.log(source, ""))
++        }
++
++        "theme reports use only predefined issue codes and counts" {
++            val finding = ThemeDiagnostics.Finding(
++                ThemeDiagnostics.Severity.WARNING,
++                ThemeDiagnostics.Code.INVALID_COLOR_VALUE,
++                "private message",
++                "private/path",
++            )
++            val report = DiagnosticSummary.theme(listOf(finding, finding))
++            check(report == "Trime theme diagnostics\nFINDINGS=2\nWARNING/INVALID_COLOR_VALUE=2\n")
++            check("UNCHECKED" in DiagnosticSummary.theme(null))
++            check("FINDINGS=0" in DiagnosticSummary.theme(emptyList()))
++        }
++    })
